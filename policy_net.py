@@ -102,35 +102,76 @@ class PolicyNet:
         self.b_d1 = np.zeros((NHIDDEN,), dtype=np.float32)
         self.w_d2 = np.zeros((n_buttons, NHIDDEN), dtype=np.float32)
         self.b_d2 = np.zeros((n_buttons,), dtype=np.float32)
+        # PPO-promotion (2026-12-01): critic (value) head, appended after the six
+        # original tensors - same append-only philosophy as sonic_policy_server.cpp's
+        # own weights-file layout, so this stays loadable against both a pre-critic
+        # file (random-inits just these two) and a post-critic one.
+        self.w_v = np.zeros((1, NHIDDEN), dtype=np.float32)
+        self.b_v = np.zeros((1,), dtype=np.float32)
 
     def load(self, path: str) -> bool:
         """Returns True if a weights file existed and was loaded, False if not found
         (caller should then use whatever default/random init it wants - but note
         sonic_policy_train.cpp will create+randomly-init the file itself on its first
         call, so in the normal driver flow this is only False before the very first
-        training call of a fresh run)."""
+        training call of a fresh run).
+
+        PPO-promotion (2026-12-01): matches sonic_policy_server.cpp's own "load
+        whatever fits, random-init the rest" fallback - a weights file written before
+        the critic head existed is SHORTER than this class's six-tensor-plus-critic
+        total, and that used to be fatal here (hard assert on exact size). Now loads
+        however many complete tensors the file actually contains, in the same
+        kernel1,kernel2,w_d1,b_d1,w_d2,b_d2,w_v,b_v order, and random-inits
+        (fan-in-scaled, matching the server's own init) only whatever comes after."""
         import os
         if not os.path.exists(path):
             return False
         raw = np.fromfile(path, dtype=np.float32)
         off = 0
-        def take(n):
+        rng = np.random.default_rng()
+
+        def take_or_init(attr: str, shape, fan_in):
             nonlocal off
-            chunk = raw[off:off + n]
-            off += n
-            return chunk
-        self.kernel1 = take(self.kernel1.size).reshape(self.kernel1.shape).copy()
-        self.kernel2 = take(self.kernel2.size).reshape(self.kernel2.shape).copy()
-        self.w_d1 = take(self.w_d1.size).reshape(self.w_d1.shape).copy()
-        self.b_d1 = take(self.b_d1.size).reshape(self.b_d1.shape).copy()
-        self.w_d2 = take(self.w_d2.size).reshape(self.w_d2.shape).copy()
-        self.b_d2 = take(self.b_d2.size).reshape(self.b_d2.shape).copy()
-        assert off == raw.size, f"weight file size mismatch: consumed {off}, file has {raw.size}"
+            n = int(np.prod(shape))
+            if off + n <= raw.size:
+                arr = raw[off:off + n].reshape(shape).copy()
+                off += n
+            else:
+                arr = rng.normal(0.0, np.sqrt(2.0 / fan_in), size=shape).astype(np.float32)
+            setattr(self, attr, arr)
+
+        def take_zero(attr: str, shape):
+            nonlocal off
+            n = int(np.prod(shape))
+            if off + n <= raw.size:
+                arr = raw[off:off + n].reshape(shape).copy()
+                off += n
+            else:
+                arr = np.zeros(shape, dtype=np.float32)
+            setattr(self, attr, arr)
+
+        take_or_init("kernel1", self.kernel1.shape, 3 * 3 * IC)
+        take_or_init("kernel2", self.kernel2.shape, 3 * 3 * OC1)
+        take_or_init("w_d1", self.w_d1.shape, FLAT)
+        take_zero("b_d1", self.b_d1.shape)
+        take_or_init("w_d2", self.w_d2.shape, NHIDDEN)
+        take_zero("b_d2", self.b_d2.shape)
+        take_or_init("w_v", self.w_v.shape, NHIDDEN)
+        take_zero("b_v", self.b_v.shape)
+        assert off <= raw.size, f"weight file size mismatch: consumed {off}, file has {raw.size}"
         return True
 
-    def _forward_chunk(self, frames: np.ndarray) -> np.ndarray:
+    def _forward_chunk(self, frames: np.ndarray, want_value: bool = False):
         """Same forward pass as before the Step 16/17 chunking fix - only ever called
-        internally with n <= FORWARD_CHUNK_SIZE, never directly by external callers."""
+        internally with n <= FORWARD_CHUNK_SIZE, never directly by external callers.
+
+        PPO-promotion (2026-12-01): want_value=True also returns the critic's value
+        estimate AND the raw (pre-sigmoid) logits, off the SAME h1 hidden layer the
+        policy head already computed - one extra tiny (NHIDDEN->1) matmul for the
+        value, no extra matmul at all for the logits (already computed on the way to
+        probs) - mirrors sonic_policy_server.cpp's own shared-backbone actor-critic
+        design, and its INFER opcode's append-only probs/value/raw-logits response,
+        exactly."""
         n = frames.shape[0]
         x = frames.reshape(n, IC, IH, IW)
         c1 = silu(conv2d_same(x, self.kernel1))   # (n, OC1, IH, IW)
@@ -140,7 +181,11 @@ class PolicyNet:
         flat = p2.reshape(n, FLAT)
         h1 = silu(flat @ self.w_d1.T + self.b_d1)  # (n, NHIDDEN)
         logits = h1 @ self.w_d2.T + self.b_d2      # (n, n_buttons)
-        return sigmoid(logits)
+        probs = sigmoid(logits)
+        if not want_value:
+            return probs
+        value = (h1 @ self.w_v.T + self.b_v)[:, 0]  # (n,)
+        return probs, logits, value
 
     def forward(self, frames: np.ndarray) -> np.ndarray:
         """frames: (N, IH, IW) float32 in [0,1]. Returns independent per-button
@@ -163,10 +208,35 @@ class PolicyNet:
             outputs.append(self._forward_chunk(frames[start:start + FORWARD_CHUNK_SIZE]))
         return np.concatenate(outputs, axis=0)
 
+    def forward_with_value(self, frames: np.ndarray):
+        """Same chunking/contract as forward(), but also returns the raw (pre-sigmoid)
+        logits (N, n_buttons) and the critic's per-frame value estimate (N,) alongside
+        the (N, n_buttons) probabilities. PPO-promotion (2026-12-01): used at rollout
+        time so both the old-policy log-prob (needs raw logits, see
+        _bce_from_raw_logits_numpy()) and the value baseline for the advantage
+        calculation never need a separate server round-trip (this project
+        deliberately keeps rollout off the server's INFER opcode - see SERVER_BIN's
+        own comment in sonic_rl_train.py for the measured IPC-overhead reasoning that
+        still applies here)."""
+        n = frames.shape[0]
+        if n <= FORWARD_CHUNK_SIZE:
+            return self._forward_chunk(frames, want_value=True)
+        probs_out, logits_out, value_out = [], [], []
+        for start in range(0, n, FORWARD_CHUNK_SIZE):
+            p, l, v = self._forward_chunk(frames[start:start + FORWARD_CHUNK_SIZE], want_value=True)
+            probs_out.append(p)
+            logits_out.append(l)
+            value_out.append(v)
+        return np.concatenate(probs_out, axis=0), np.concatenate(logits_out, axis=0), np.concatenate(value_out, axis=0)
+
     def sample_buttons(self, frame: np.ndarray, rng: np.random.Generator) -> np.ndarray:
         """frame: (IH, IW). Returns a (n_buttons,) 0/1 int array - each button sampled
         independently as Bernoulli(p_k). The empty set (all zeros = no-op) and every
         combo (including ones never explicitly enumerated, e.g. DOWN+C) are all directly
-        reachable - there is no fixed menu restricting which subsets can come out."""
+        reachable - there is no fixed menu restricting which subsets can come out.
+        Not used by the real rollout path any more (see run_episode()'s own CPU-fallback
+        branch, which calls forward_with_value() directly so it can also keep the raw
+        logits/value needed for PPO) - kept for any standalone/diagnostic caller that
+        only wants an action, no training-time bookkeeping."""
         probs = self.forward(frame[None, :, :])[0]
         return (rng.random(self.n_buttons) < probs).astype(np.int8)
