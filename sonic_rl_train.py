@@ -1165,14 +1165,27 @@ class PolicyServerClient:
             self.proc.kill()
 
 
-def run_episode(env, tracker, policy=None, rng=None, max_steps=1000, pre_visited=None, render_fps=None):
+def run_episode(env, tracker, policy=None, rng=None, max_steps=1000, pre_visited=None, render_fps=None,
+                 server=None):
     """policy=None -> uniform random action selection (baseline run, no learning).
-    policy=a PolicyNet -> each step's action comes from the numpy CPU forward pass
-    (policy.forward_with_value()) - see the SERVER_BIN comment above for why this
-    stays off the server's GPU-backed INFER opcode at this model's real size
-    (288,658 params): measured IPC round-trip overhead exceeds the compute it would
-    save. The server is still used, just only for TRAIN calls (see train_on_batch()),
-    not rollout.
+    policy=a PolicyNet, server=None -> numpy CPU forward pass
+    (policy.forward_with_value()) - see the SERVER_BIN comment above for the
+    single-process measurement this is based on (CPU wins when there's only one
+    rollout happening at a time: IPC round-trip overhead exceeds the compute it
+    would save).
+    policy=a PolicyNet, server=a PolicyServerClient -> each step's action comes
+    from the server's GPU-backed INFER opcode instead. PPPO-fix (2026-12-01,
+    Foxo's catch): the single-process CPU-wins measurement does NOT generalize to
+    the PARALLEL multi-worker case - with N worker processes each running their
+    own stable_retro emulator (real CPU cost) AND their own numpy-CPU forward pass,
+    the workers compete with each other for the same handful of physical cores.
+    Routing each worker's inference through the shared GPU instead frees that CPU
+    budget for emulation alone. This is exactly what the original 2026-11-30 PPPO
+    benchmark measured (confirmed via AMDGPU sysfs: gpu_busy_percent=100 at N=8,
+    ~6.4x throughput over N=1) - lost when PPO-promotion reverted ALL rollout to
+    CPU without distinguishing the two cases, which silently broke that scaling
+    (N=4/N=8 measured WORSE than N=1 afterward). pppo_worker.py passes its own
+    server here; the single-process main() loop does not.
     Returns dict with frames, actions, rewards (for training runs) plus stats.
 
     Tracks info['lives'] every step and ends the episode the instant it decreases
@@ -1237,11 +1250,14 @@ def run_episode(env, tracker, policy=None, rng=None, max_steps=1000, pre_visited
             # net progress for the rest of the episode). Removed - the raw, possibly-
             # simultaneous button vector now goes straight to env.step(), same as a
             # real controller would.
-            probs, step_old_logits_full, step_value_full = policy.forward_with_value(
-                (gray[None, :, :].astype(np.float32) / 255.0))
-            probs = probs[0]
-            step_old_logits = step_old_logits_full[0]
-            step_value = float(step_value_full[0])
+            if server is not None:
+                probs, step_value, step_old_logits = server.infer(gray)
+            else:
+                probs, step_old_logits_full, step_value_full = policy.forward_with_value(
+                    (gray[None, :, :].astype(np.float32) / 255.0))
+                probs = probs[0]
+                step_old_logits = step_old_logits_full[0]
+                step_value = float(step_value_full[0])
             button_vec = (rng.random(len(probs)) < probs).astype(np.int8)
         values.append(step_value)
         old_logits_list.append(step_old_logits)
