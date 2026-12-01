@@ -41,6 +41,14 @@ def ppo_worker_main(worker_id, weights_path, task_q, result_q,
                           inttype=retro.data.Integrations.ALL, render_mode=None)
     tracker = CheckpointTracker(boxes, extend_past_end=extend_past_end)
     policy = PolicyNet(N_BUTTONS)
+    # Muse's review (2026-12-01), point 3: PolicyNet.__init__ is all-zeros, and this
+    # was never loaded here. Currently harmless - rollout goes through server=
+    # (server.infer(), see run_episode()'s docstring for why), and run_episode()
+    # only ever checks `policy is None` vs not, never reads its weights when a
+    # server is passed. But an unloaded zero policy sitting here is a latent trap
+    # for any future change that reintroduces a CPU-fallback read of it (and costs
+    # nothing to avoid) - load it for real, and keep it current on every RELOAD too.
+    policy.load(weights_path)
     server = PolicyServerClient(SERVER_BIN, weights_path, IW, IH, N_BUTTONS)
     try:
         while True:
@@ -49,6 +57,7 @@ def ppo_worker_main(worker_id, weights_path, task_q, result_q,
                 break
             if task[0] == "RELOAD":
                 server.reload()
+                policy.load(weights_path)
                 result_q.put((worker_id, "RELOADED", None))
                 continue
             if task[0] == "RUN_EPISODE":
