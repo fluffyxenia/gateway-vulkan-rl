@@ -20,3 +20,7 @@ retro_batch.bin
 # OS/editor noise
 .DS_Store
 nohup.out
+
+# Historical logs, backups, superseded weight snapshots, raw per-episode action logs
+action_logs/
+logs/
