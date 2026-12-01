@@ -42,6 +42,7 @@ timing this implies. Default 0 preserves the exact original Act1-only behavior.
 """
 import json
 import os
+import shutil
 import struct
 import sys
 import time
@@ -433,6 +434,12 @@ POLICY_HEALTH_CHECK_EVERY = 20  # episodes
 BOSS_DEFEAT_RATE_BUCKET = 50  # episodes
 POLICY_HEALTH_STD_FLOOR = 0.02
 POLICY_HEALTH_ACCURACY_FLOOR = 0.90  # majority-baseline on these frames is 0.9644
+# Housekeeping (investigation H6/H8, 2026-12-01): snapshot the live weights
+# every 50 episodes so a degraded policy cannot destroy the good weights
+# in place, and stop (not just warn) when the health check fails. Set
+# HALT_ON_HEALTH_FAILURE = False to restore the old warn-and-continue.
+SNAPSHOT_EVERY = 50  # episodes
+HALT_ON_HEALTH_FAILURE = True
 
 # Full Genesis controller, in the order stable-retro/env.buttons reports it (confirmed
 # empirically earlier this project). This is the order env.step() expects a MultiBinary
@@ -1018,11 +1025,26 @@ def main():
                           f"({'*** CORRUPTED - STOP AND INVESTIGATE ***' if bad else 'clean'})")
                 except OSError as e:
                     print(f"  [weights check] could not read {WEIGHTS_FILE}: {e}")
+            if (ep_i + 1) % SNAPSHOT_EVERY == 0:
+                # Snapshot AFTER this episode's TRAIN call, so the file holds
+                # the post-update weights. Same directory as WEIGHTS_FILE,
+                # so it survives even if the live file is overwritten next
+                # episode. Old snapshots are kept (~1.2 MB each for the
+                # ~289k-param net); prune by hand if disk gets tight.
+                snap = f"{WEIGHTS_FILE}.ep{ep_i + 1}"
+                shutil.copyfile(WEIGHTS_FILE, snap)
+                print(f"  [snapshot] weights saved to {snap}")
             if (ep_i + 1) % POLICY_HEALTH_CHECK_EVERY == 0:
                 # Step 15: standing entropy-collapse check - see its comment above
                 # POLICY_HEALTH_CHECK_EVERY for why this exists. Uses the JUST-UPDATED
                 # policy (reloaded next iteration) against THIS episode's own real
                 # frames - cheap, no extra env steps.
+                # H8 fix: reload first, otherwise this evaluates the policy
+                # as loaded at the start of this episode — one update stale —
+                # and can never catch a single-episode blowup on the episode
+                # it happens. policy.load() is the same call the top of the
+                # loop already makes each episode.
+                policy.load(WEIGHTS_FILE)
                 mean_p, std_p, acc = check_policy_health(policy, health_frames, health_actions)
                 print(f"  [health ep{ep_i+1}] (checked against {health_frames.shape[0]} FIXED real "
                       f"demo frames, not self-play) per-button mean={np.round(mean_p, 3).tolist()} "
@@ -1042,6 +1064,15 @@ def main():
                     print(f"  *** WARNING: POSSIBLE POLICY DEGRADATION at episode {ep_i+1} - "
                           f"{'; '.join(reasons)}. See AGENTS.md 'Step 15'. Consider stopping "
                           f"and inspecting before continuing. ***", file=sys.stderr)
+                    if HALT_ON_HEALTH_FAILURE:
+                        # H6 fix: stop here instead of training on for hundreds
+                        # more episodes over the degraded weights. The
+                        # try/finally in main() still shuts the server down
+                        # cleanly, and the latest snapshot (above) holds the
+                        # last known-good weights to resume from.
+                        print(f"  *** HALTING: health check failed at episode {ep_i+1} "
+                              f"(HALT_ON_HEALTH_FAILURE=True). ***", file=sys.stderr)
+                        sys.exit(1)
                 sys.stderr.flush()
             sys.stdout.flush()
             del ep
