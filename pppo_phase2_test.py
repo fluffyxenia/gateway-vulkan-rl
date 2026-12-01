@@ -14,6 +14,8 @@ import shutil
 import numpy as np
 import multiprocessing as mp
 
+sys.path.insert(0, "/home/foxo/gateway-vulkan-rl")  # -I doesn't add the
+                                                    # script's own dir on this box
 from sonic_rl_train import (
     train_on_batch, parse_coords_file, GAME, COORDS_FILE, SERVER_BIN,
     IW, IH, N_BUTTONS, LR, PolicyNet, PolicyServerClient,

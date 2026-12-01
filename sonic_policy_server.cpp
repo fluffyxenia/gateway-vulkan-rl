@@ -96,6 +96,14 @@
 //               response: int32 status (0=all finite, 1=non-finite loss seen at least
 //                         once this call - matches the old trainer's nan-diag trigger
 //                         condition), then nepoch float32 = average pg_loss per epoch
+//   'R' RELOAD request:  no payload. Re-reads weights_path from disk into the
+//               already-resident tensors - no process restart, no Vulkan/graph
+//               re-init (PPPO Phase 1, 2026-12-01). This is what makes "N
+//               inference-only worker servers pick up the coordinator's latest
+//               TRAIN update between rounds" cheap.
+//               response: 1 byte, literal 'K' - the caller's reload() blocks on
+//               exactly this byte, so a subsequent INFER is guaranteed to see the
+//               new weights.
 //   'Q' QUIT   request:  no payload, no response - flush weights to disk and exit(0)
 //   EOF on stdin is treated the same as an explicit QUIT (flush + exit 0), so a client
 //   that simply closes the pipe still leaves weights in a consistent, saved state.
@@ -308,6 +316,42 @@ int main(int argc, char ** argv) {
         wf.write(reinterpret_cast<char*>(host.data()), TOTAL_PARAMS*sizeof(float));
         fprintf(stderr, "Weights saved to %s\n", weights_path.c_str());
         fflush(stderr);
+    };
+
+    // PPPO Phase 1 (2026-12-01, gap 2 from Muse's review - docstrings on the Python
+    // side already claimed this opcode existed; it didn't): re-read weights_path from
+    // disk into the already-resident tensors, no process restart, no Vulkan/graph
+    // re-init - this is what makes "N inference-only worker servers pick up the
+    // coordinator's latest TRAIN update between rounds" cheap. Unlike the startup
+    // load block above, this does NOT fall back to fan-in random-init on a short
+    // read - a reload is always loading a file THIS server (or an equivalent one)
+    // already wrote via save_weights(), in the exact same TOTAL_PARAMS-length,
+    // 8-tensor-order layout, so a short/missing file here is a real error, not an
+    // expected "older pre-critic file" case.
+    auto reload_weights = [&]() -> bool {
+        std::ifstream wf(weights_path, std::ios::binary);
+        if (!wf) {
+            fprintf(stderr, "RELOAD: could not open %s\n", weights_path.c_str());
+            return false;
+        }
+        std::vector<float> host(TOTAL_PARAMS);
+        wf.read(reinterpret_cast<char*>(host.data()), TOTAL_PARAMS*sizeof(float));
+        if (!wf) {
+            fprintf(stderr, "RELOAD: %s is shorter than expected (%lld params) - not reloading\n",
+                    weights_path.c_str(), (long long)TOTAL_PARAMS);
+            return false;
+        }
+        size_t off = 0;
+        auto load_t = [&](ggml_tensor * t) {
+            int64_t n = ggml_nelements(t);
+            ggml_backend_tensor_set(t, host.data()+off, 0, n*sizeof(float));
+            off += n;
+        };
+        load_t(kernel1); load_t(kernel2); load_t(w_d1); load_t(b_d1); load_t(w_d2); load_t(b_d2);
+        load_t(w_v); load_t(b_v);
+        fprintf(stderr, "RELOAD: re-read %lld params from %s\n", (long long)TOTAL_PARAMS, weights_path.c_str());
+        fflush(stderr);
+        return true;
     };
 
     {
@@ -709,6 +753,19 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "QUIT received - flushing weights\n");
             save_weights();
             break;
+        }
+
+        if (opcode == 'R') {
+            // PPPO Phase 1 (2026-12-01): no payload - re-read weights_path (see
+            // reload_weights()'s own comment), then ack with a single 'K' byte so the
+            // caller's reload() (which blocks on exactly 1 byte) is guaranteed the new
+            // weights are already resident by the time it returns, before issuing any
+            // INFER that depends on them.
+            reload_weights();
+            const char ack = 'K';
+            write_exact(&ack, 1);
+            fflush(stdout);
+            continue;
         }
 
         if (opcode == 'I') {

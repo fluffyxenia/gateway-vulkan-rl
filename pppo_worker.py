@@ -54,8 +54,13 @@ def ppo_worker_main(worker_id, weights_path, task_q, result_q,
             if task[0] == "RUN_EPISODE":
                 _, seed, max_steps = task
                 rng = np.random.default_rng(seed)
+                # PPO-promotion fix (Muse's review, 2026-12-01, gap 1): run_episode()
+                # no longer takes a server= argument - rollout is numpy CPU
+                # (policy.forward_with_value()) now, not server.infer(). This
+                # worker's own `server` is still used below, just only for
+                # reload()/quit(), never rollout.
                 ep = run_episode(env, tracker, policy=policy, rng=rng, max_steps=max_steps,
-                                  pre_visited=pre_visited, server=server)
+                                  pre_visited=pre_visited)
                 result_q.put((worker_id, "EPISODE", ep))
                 del ep  # drop our own reference before trimming - the queue already
                         # pickled a copy, this process doesn't need to hold one too

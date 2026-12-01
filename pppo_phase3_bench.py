@@ -16,6 +16,8 @@ import time
 import multiprocessing as mp
 import numpy as np
 
+sys.path.insert(0, "/home/foxo/gateway-vulkan-rl")  # -I doesn't add the
+                                                    # script's own dir on this box
 from pppo_phase2_test import worker_main
 
 
