@@ -84,6 +84,29 @@ int main(int argc, char ** argv) {
     // mechanism, which plain LR reduction did not address on its own.
     float weight_decay = argc > 11 ? std::atof(argv[11]) : 0.01f;
 
+    // Label smoothing (re-applied 2026-12-10, see AGENTS.md/memory "BC-pretrain
+    // saturation fix" - this exact fix was live, verified, then found regressed/lost
+    // sometime between 2026-11-27 and 2026-12-08). Raw hard 0/1 BCE targets only
+    // truly minimize loss as |logit| -> infinity, pulling every training example
+    // toward extreme confidence with nothing holding genuinely ambiguous/
+    // under-covered frames calibrated near 0.5 - this saturates logits past the RL
+    // side's +/-10 clamp and, per a direct 2026-12-10 probability trace, leaves the
+    // policy's real outputs clustered in an uncommitted 0.3-0.7 "mushy middle" even
+    // on frames where it should commit. LABEL_SMOOTH_EPS's asymptotes (eps, 1-eps)
+    // deliberately match the RL server's own probability clamp bounds [0.02, 0.98],
+    // so BC-pretrain targets and RL-side output range agree by construction.
+    const float LABEL_SMOOTH_EPS = 0.02f;
+    // Ramp the smoothing in gradually over the first slice of training rather than
+    // applying the full epsilon from epoch 0 (Foxo's point, 2026-12-10: policies
+    // generally respond better to gradual change than an immediate shift, same
+    // reasoning as the hysteresis action-thresholds' narrow-gap design). Early
+    // epochs start at hard 0/1 targets (fastest initial fitting, matches what this
+    // trainer always did before) and linearly ease up to the full LABEL_SMOOTH_EPS
+    // by the end of the ramp window, holding constant after - avoids yanking the
+    // target distribution to its final smoothed shape in one step partway through
+    // an already-in-progress convergence.
+    const double LABEL_SMOOTH_RAMP_FRACTION = 0.2;  // ramp completes by 20% of nepoch
+
     const int64_t IC = 1, OC1 = 8, OC2 = 16;
     const int64_t PW1 = IW/2, PH1 = IH/2;   // after pool1
     const int64_t PW2 = PW1/2, PH2 = PH1/2; // after pool2
@@ -271,6 +294,8 @@ int main(int argc, char ** argv) {
            (long long)OC1, (long long)OC1, (long long)OC2, (long long)FLAT, (long long)NHIDDEN, (long long)N_BUTTONS);
     printf("total_frames=%lld minibatch_size=%lld n_minibatches/epoch=%lld nepoch=%lld lr=%g entropy_coef=%g weight_decay=%g\n",
            (long long)TOTAL, (long long)NBATCH, (long long)n_minibatches, (long long)nepoch, lr, entropy_coef, weight_decay);
+    printf("label_smooth_eps=%g ramped 0->eps over first %g epochs (%.0f%% of nepoch)\n",
+           LABEL_SMOOTH_EPS, LABEL_SMOOTH_RAMP_FRACTION * (double)nepoch, LABEL_SMOOTH_RAMP_FRACTION * 100.0);
 
     std::mt19937 shuffle_rng(42);
     std::vector<int64_t> order(TOTAL);
@@ -282,12 +307,22 @@ int main(int argc, char ** argv) {
     for (int64_t epoch = 0; epoch < nepoch; ++epoch) {
         std::shuffle(order.begin(), order.end(), shuffle_rng);
         double epoch_loss_sum = 0.0;
+        // Linear ramp: eps_t goes 0 -> LABEL_SMOOTH_EPS over the first
+        // LABEL_SMOOTH_RAMP_FRACTION of nepoch, then holds at LABEL_SMOOTH_EPS.
+        double ramp_epochs = std::max(1.0, LABEL_SMOOTH_RAMP_FRACTION * (double)nepoch);
+        float eps_t = LABEL_SMOOTH_EPS * (float)std::min(1.0, (double)epoch / ramp_epochs);
         for (int64_t mb = 0; mb < n_minibatches; ++mb) {
             // gather this minibatch's samples (in shuffled order) into contiguous host buffers
             for (int64_t i = 0; i < NBATCH; ++i) {
                 int64_t src = order[mb*NBATCH + i];
                 std::copy_n(all_frames.begin() + src*NE_IN, NE_IN, mb_frames.begin() + i*NE_IN);
                 std::copy_n(all_button_mask.begin() + src*N_BUTTONS, N_BUTTONS, mb_bmask.begin() + i*N_BUTTONS);
+                // Label smoothing (see the comment above LABEL_SMOOTH_EPS): hard 0/1
+                // targets eased toward (eps_t, 1-eps_t) at this epoch's ramp position.
+                for (int64_t k = 0; k < N_BUTTONS; ++k) {
+                    float raw = mb_bmask[i*N_BUTTONS + k];
+                    mb_bmask[i*N_BUTTONS + k] = raw * (1.0f - 2.0f*eps_t) + eps_t;
+                }
                 mb_adv[i] = all_advantage[src];
             }
 

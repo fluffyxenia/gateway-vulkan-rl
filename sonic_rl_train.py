@@ -530,6 +530,45 @@ VALUE_COEF = 0.5
 # CleanRL default) - same "start at the standard default, verify empirically before
 # trusting it at this project's scale" discipline as every other borrowed constant here.
 CLIP_EPS = 0.2
+# Deterministic action thresholding (2026-12-05->12-08, Foxo's catch while watching a
+# live render session: the policy kept jumping/insta-shielding on a loop section it
+# needed to just run through). Independent per-button Bernoulli sampling every single
+# step means ANY nonzero probability compounds badly over a sustained run:
+# P(fires at least once in N steps) = 1-(1-p)^N, e.g. p=0.01 over 180 steps (~3s at
+# 60Hz) is already ~84% likely to fire at least once. First attempt was a
+# confidence-gated band (stochastic only inside [0.3, 0.7], deterministic outside) -
+# Foxo's direct observation watching real rollouts: low-confidence outputs here
+# typically sit in the 25-75% range, i.e. almost exactly that "still stochastic" zone,
+# so the band fix barely changed anything. Foxo's call, reasoned directly: a tiny CNN
+# may simply never resolve a genuinely hard/ambiguous frame to near-0/near-1, so ANY
+# stochastic sampling zone is a coin flip the policy has no real control over. Given
+# this project already leans on BC-anchor demo data for most of its real learning
+# signal (not pure from-scratch RL exploration), pure deterministic thresholding
+# (press if p>0.5, nothing else) is the better default - the entropy bonus still
+# shapes the probability distribution during TRAINING, it just no longer decides what
+# happens during rollout. Tradeoff, stated plainly: a wrong deterministic call repeats
+# identically every time until a gradient update actually moves that probability past
+# 0.5 - no stochastic escape hatch anymore. Does NOT change the PPO math -
+# old_neg_logprob is computed from the real probs/raw logits crossed with whatever
+# action was actually taken, same as before, regardless of how that action was chosen.
+# Hysteresis thresholding (2026-12-08, Foxo's design): the flat p>0.5 rule above still
+# lets single-frame noise right at the boundary flip a button every step with zero
+# actual signal change - straightforward Schmitt-trigger fix, narrow gap per Foxo's own
+# reasoning (nets tolerate oscillating between two CLOSE values fine; it's bouncing
+# between extremes that's costly, so the press/release gap should be as narrow as it
+# can be while still killing boundary noise - a short-travel keyboard switch, not a
+# long-travel one). A button already held only releases once prob drops below
+# RELEASE_THRESHOLD; a button not held only presses once prob rises above
+# PRESS_THRESHOLD. Starting values, not load-bearing constants - widen if it still
+# chatters, narrow further if it ever feels sluggish to release.
+# Narrowed 2026-12-10: a direct 400-step probability trace at 0.55/0.45 showed RIGHT
+# sitting at 0.39-0.44 (never crossing 0.55) through long idle stretches - the band was
+# wide enough, relative to this (currently unsmoothed) policy's actual confidence
+# range, to suppress real forward-movement signal, not just boundary noise. Narrower
+# band trades some noise-suppression back for not costing real movement while label
+# smoothing (which should widen the policy's real output spread) isn't live yet.
+PRESS_THRESHOLD = 0.52
+RELEASE_THRESHOLD = 0.48
 ADVANTAGE_CLIP = 3.0
 DEATH_PENALTY = -2.0  # same scale as CheckpointTracker.HAZARD_PENALTY
 # Step 37c (Foxo's idea, 2026-11-16): tiny per-step time penalty, added after the
@@ -1224,6 +1263,7 @@ def run_episode(env, tracker, policy=None, rng=None, max_steps=1000, pre_visited
     defeat_pending_since = None       # Step 30 primary signal's confirmation-window
     defeat_pending_timer_val = None   # state - see the elif boss_fight_started: block below.
     hold_counters = np.zeros(N_BUTTONS, dtype=np.int32)  # Step 37m: consecutive frames each button has been held, reset to 0 on release
+    prev_button_vec = np.zeros(N_BUTTONS, dtype=np.int8)  # hysteresis state (2026-12-08) - see PRESS_THRESHOLD/RELEASE_THRESHOLD
     for t in range(max_steps):
         gray = downsample_gray(obs, IW, IH)
         if policy is None:
@@ -1258,7 +1298,17 @@ def run_episode(env, tracker, policy=None, rng=None, max_steps=1000, pre_visited
                 probs = probs[0]
                 step_old_logits = step_old_logits_full[0]
                 step_value = float(step_value_full[0])
-            button_vec = (rng.random(len(probs)) < probs).astype(np.int8)
+            # Hysteresis thresholding (see the comment above PRESS_THRESHOLD for the
+            # full reasoning) - no per-step coin flip, act on the policy's own call
+            # every time, but a held button only releases below RELEASE_THRESHOLD and
+            # an unheld button only presses above PRESS_THRESHOLD, so single-frame
+            # boundary noise around 0.5 no longer flips the button every step.
+            button_vec = np.where(
+                prev_button_vec == 1,
+                (probs > RELEASE_THRESHOLD).astype(np.int8),
+                (probs > PRESS_THRESHOLD).astype(np.int8),
+            )
+            prev_button_vec = button_vec
         values.append(step_value)
         old_logits_list.append(step_old_logits)
         mb = buttons_to_multibinary(button_vec)
