@@ -1519,6 +1519,12 @@ def run_episode(env, tracker, policy=None, rng=None, max_steps=1000, pre_visited
         "outcome": outcome,
         "ring_reward_total": ring_reward_total,    # Step 23 diagnostic
         "score_reward_total": score_reward_total,  # Step 23 diagnostic
+        "end_x": x,  # 2026-12-10: per-run final x, to distinguish "stalled at the
+        "end_y": y,  # same spot as last time" from "made real progress, died/timed
+                     # out further along" - the (n_checkpoints, outcome, length) tuple
+                     # alone can't tell those apart (see the stall-probe trace that
+                     # found this episode's policy repeatedly failing to clear
+                     # PRESS_THRESHOLD on the jump buttons at a fixed x).
     }
 
 
@@ -2137,6 +2143,7 @@ def main():
                 "outcome": ep["outcome"],
                 "ring_reward_total": ep["ring_reward_total"],
                 "score_reward_total": ep["score_reward_total"],
+                "end_x": ep["end_x"],
             }
             train_stats.append(light)
             save_action_log(ep["actions"], log_dir, f"train_ep{ep_i+1:03d}_outcome-{light['outcome']}")
@@ -2202,7 +2209,7 @@ def main():
             pg_loss_note = f"last_batch_pg_loss={epoch_losses.mean():+.4f}" if epoch_losses is not None else "last_batch_pg_loss=(pending first batch)"
             print(f"[train {ep_i+1:3d}/{n_train}] reward={light['total_reward']:+.1f} "
                   f"checkpoints={light['n_checkpoints']:2d}/{tracker.n_checkpoints+tracker.n_enemy+1} "
-                  f"len={light['length']:4d} outcome={light['outcome']} "
+                  f"len={light['length']:4d} outcome={light['outcome']} end_x={light['end_x']:5d} "
                   f"ring_r={light['ring_reward_total']:+.3f} score_r={light['score_reward_total']:+.3f} "
                   f"{pg_loss_note}{lr_note}{mem_note}")
 
