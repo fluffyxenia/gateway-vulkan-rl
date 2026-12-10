@@ -69,7 +69,21 @@ def build_combined_batch(demo_paths, box_override=None, exclude_paths=None):
         all_actions.append(result["actions"])
         per_demo_stats.append((path, result["n_frames"], result["sanity_passed"]))
 
-    frames = np.concatenate(all_frames, axis=0).astype(np.float32)
+    # Normalize to [0,1] here, matching the convention every other caller in this
+    # project uses at its own point of actual use (see sonic_rl_train.py's
+    # PolicyServerClient.infer()/train() and policy_net.py's forward_with_value() -
+    # both divide by 255.0 right before feeding frames to a network). This script
+    # used to skip that and feed raw 0-255 bytes straight into sonic_policy_train's
+    # conv net - found 2026-12-10 while chasing a BC-pretrain run that NaN'd on
+    # literally the first minibatch regardless of data (even pure noise), lr, batch
+    # size, or ggml backend/hardware. Isolated by comparing normalized vs
+    # unnormalized noise batches directly: unnormalized gave loss=624 (vs the
+    # expected ~6.9 untrained-random baseline) and NaN'd on step 2 universally;
+    # normalized gave loss=6.95, stayed bounded, zero NaN. Every BC-pretrained
+    # checkpoint produced before this fix was trained on pixel inputs ~255x larger
+    # than what the policy ever sees at real rollout/RL time - a real train/
+    # inference scale mismatch, not just a numerical-stability issue.
+    frames = np.concatenate(all_frames, axis=0).astype(np.float32) / 255.0
     actions = np.concatenate(all_actions, axis=0).astype(np.float32)
     assert frames.shape[0] == actions.shape[0]
     assert actions.shape[1] == N_BUTTONS, f"expected {N_BUTTONS} button columns, got {actions.shape[1]}"
