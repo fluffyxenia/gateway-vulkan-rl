@@ -2,13 +2,15 @@
 on the persistent sonic_policy_server, separating first-call (one-time Vulkan/shader
 warm-up) from steady-state, same methodology as sonic_policy_train.cpp's own timing
 summary."""
+import sys
+sys.path.insert(0, "/home/foxo/gateway-vulkan-rl")
 import numpy as np
 import struct
 import subprocess
-import sys
 import time
+from sonic_rl_train import N_BUTTONS
 
-IW, IH, N_BUTTONS = 80, 56, 10
+IW, IH = 80, 56
 NE_IN = IW * IH
 SERVER = "/home/foxo/gateway-vulkan-rl/sonic_policy_server"
 WEIGHTS = "/home/foxo/gateway-vulkan-rl/sonic_policy_weights.bin"
