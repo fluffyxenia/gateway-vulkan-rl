@@ -38,7 +38,10 @@ import stable_retro as retro
 sys.path.insert(0, "/home/foxo/gateway-vulkan-rl")
 from checkpoints import parse_coords_file, CheckpointTracker  # noqa: F401 (re-exported for bc_pretrain.py)
 from policy_net import IW, IH
-from sonic_rl_train import GAME, COORDS_FILE, BUTTONS, multibinary_to_buttons, downsample_gray
+from sonic_rl_train import (
+    GAME, COORDS_FILE, BUTTONS, multibinary_to_buttons, downsample_gray,
+    demo_actions_to_axis_labels,
+)
 
 
 def load_demo_npz(path: str):
@@ -286,6 +289,12 @@ def ingest(npz_path: str, truncate_at_trigger: bool = True, box_override=None, f
 
     frames = replayed["frames"]
     actions_bt = multibinary_to_buttons(replayed["actions"])  # (T, N_BUTTONS)
+    # 2026-12-11: new 3-output axis labels, computed alongside the old 10-output
+    # ones (not yet wired into bc_pretrain.py's batch packing - see
+    # /home/foxo/.claude/plans/sunny-hopping-reef.md Phase 1). Purely additive for
+    # now so the existing 10-output pipeline is untouched while this gets verified
+    # independently against real demo data.
+    axis_actions_bt = demo_actions_to_axis_labels(replayed["actions"])  # (T, 3)
 
     coverage_detail = None
     if full_act:
@@ -317,11 +326,13 @@ def ingest(npz_path: str, truncate_at_trigger: bool = True, box_override=None, f
     elif truncate_at_trigger and first_entry is not None:
         frames = frames[:first_entry + 1]
         actions_bt = actions_bt[:first_entry + 1]
+        axis_actions_bt = axis_actions_bt[:first_entry + 1]
         print(f"  truncated to {len(frames)} frames (up to and including the cutscene-trigger entry)")
 
     return {
         "frames": frames,
         "actions": actions_bt,
+        "axis_actions": axis_actions_bt,
         "n_frames": len(frames),
         "sanity_passed": passed,
         "sanity_detail": detail,

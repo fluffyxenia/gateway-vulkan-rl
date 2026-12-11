@@ -894,6 +894,70 @@ def multibinary_to_buttons(full_vec: np.ndarray) -> np.ndarray:
     return np.asarray(full_vec)[..., _LEARNABLE_IDX_IN_FULL]
 
 
+# 2026-12-11 (Foxo's call, after ~a month of recurring PPO flat-probability
+# collapses - two confirmed instances of LEFT+RIGHT or an equivalent independent-
+# sigmoid pair saturating simultaneously): new 3-output axis action space, scoped in
+# /home/foxo/.claude/plans/sunny-hopping-reef.md. AXIS_BUTTONS/N_BUTTONS below are the
+# NEW single source of truth going forward; LEARNABLE_BUTTONS/the old 10-output
+# N_BUTTONS and buttons_to_multibinary()/multibinary_to_buttons() above are kept
+# un-renamed for now so nothing currently depending on them silently breaks mid-
+# migration - they'll be removed once every caller (rollout decode, policy_net
+# construction, the C++ trainer/server CLI args) has moved to the axis scheme.
+#
+# Label/axis convention (arbitrary but fixed): UD axis label 1.0=DOWN, 0.0=UP,
+# 0.5=neither; LR axis label 1.0=RIGHT, 0.0=LEFT, 0.5=neither. JUMP label is a plain
+# 1.0/0.0 (B/A/C collapsed via OR - confirmed lossless: these three are never pressed
+# simultaneously in any of the 137,245 real demo frames across demos/+demos_fullact/).
+AXIS_BUTTONS = ['UD', 'LR', 'JUMP']
+N_AXIS_BUTTONS = len(AXIS_BUTTONS)
+
+
+def demo_actions_to_axis_labels(full_vec: np.ndarray) -> np.ndarray:
+    """Given a (T, len(BUTTONS)) array in the full Genesis-controller order (same
+    input multibinary_to_buttons() takes - straight from a stable-retro recording's
+    "actions" array), returns (T, 3) float32 soft-label targets in AXIS_BUTTONS order
+    (UD, LR, JUMP) for the new axis-based BC-pretrain scheme.
+
+    Simultaneous opposing-direction presses are rare in real demo data (confirmed:
+    71/137245 frames for LEFT+RIGHT, 16/137245 for UP+DOWN across every real demo in
+    demos/+demos_fullact/) but do happen, and silently picking e.g. "RIGHT always
+    wins ties" would bake in a made-up rule no real controller follows. Instead this
+    tie-breaks via "last single-direction state wins" - matching the real Genesis
+    hardware behavior already documented and relied on elsewhere in this file (see
+    the long comment above the hysteresis button_vec assignment in run_episode():
+    checked directly what a literal simultaneous LEFT+RIGHT input does on the real
+    emulator, and it continues whichever direction was most recently the active one,
+    not a coinflip). A frame with both held and NO prior single-direction state this
+    demo (i.e. both-held from frame 0) falls back to the neutral 0.5 label - genuinely
+    ambiguous, not worth inventing a rule for a case this rare."""
+    full_vec = np.asarray(full_vec)
+    T = full_vec.shape[0]
+    b_col, a_col, c_col = BUTTONS.index('B'), BUTTONS.index('A'), BUTTONS.index('C')
+    up_col, down_col = BUTTONS.index('UP'), BUTTONS.index('DOWN')
+    left_col, right_col = BUTTONS.index('LEFT'), BUTTONS.index('RIGHT')
+
+    jump_label = np.maximum(np.maximum(full_vec[:, b_col], full_vec[:, a_col]),
+                             full_vec[:, c_col]).astype(np.float32)
+
+    def axis_labels(neg_col: int, pos_col: int) -> np.ndarray:
+        neg = full_vec[:, neg_col].astype(bool)
+        pos = full_vec[:, pos_col].astype(bool)
+        out = np.full(T, 0.5, dtype=np.float32)
+        out[pos & ~neg] = 1.0
+        out[neg & ~pos] = 0.0
+        last_state = 0.5  # no prior single-direction state yet this demo
+        for t in range(T):
+            if pos[t] and neg[t]:
+                out[t] = last_state
+            elif pos[t] or neg[t]:
+                last_state = out[t]
+        return out
+
+    ud_label = axis_labels(up_col, down_col)   # neg=UP->0.0, pos=DOWN->1.0
+    lr_label = axis_labels(left_col, right_col)  # neg=LEFT->0.0, pos=RIGHT->1.0
+    return np.stack([ud_label, lr_label, jump_label], axis=1)
+
+
 def downsample_gray(frame: np.ndarray, iw: int, ih: int) -> np.ndarray:
     """Returns uint8 (0-255), NOT normalized - Step 37f (2026-11-16): this used to
     return float32 in [0,1] directly, meaning every stored stacked-frame sample cost
