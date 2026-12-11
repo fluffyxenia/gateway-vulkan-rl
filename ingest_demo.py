@@ -288,13 +288,14 @@ def ingest(npz_path: str, truncate_at_trigger: bool = True, box_override=None, f
     print(f"  [sanity check: old cutscene trigger] {'PASSED' if passed else 'FAILED/WARNING (expected for full_act demos)' if full_act else 'FAILED/WARNING'}: {detail}")
 
     frames = replayed["frames"]
-    actions_bt = multibinary_to_buttons(replayed["actions"])  # (T, N_BUTTONS)
-    # 2026-12-11: new 3-output axis labels, computed alongside the old 10-output
-    # ones (not yet wired into bc_pretrain.py's batch packing - see
-    # /home/foxo/.claude/plans/sunny-hopping-reef.md Phase 1). Purely additive for
-    # now so the existing 10-output pipeline is untouched while this gets verified
-    # independently against real demo data.
-    axis_actions_bt = demo_actions_to_axis_labels(replayed["actions"])  # (T, 3)
+    # 2026-12-11 (Phase 3 cutover - see /home/foxo/.claude/plans/sunny-hopping-reef.md):
+    # the 3-output axis labels are now the PRIMARY "actions" this function returns -
+    # everything downstream (bc_pretrain.py's batch packing, the C++ trainer/server)
+    # consumes whatever shows up under "actions". The old 10-wide per-button labels
+    # are kept under "actions_legacy10" for debugging/reference only - nothing reads
+    # it anymore.
+    actions_bt = demo_actions_to_axis_labels(replayed["actions"])  # (T, 3)
+    actions_legacy10 = multibinary_to_buttons(replayed["actions"])  # (T, 10), unused
 
     coverage_detail = None
     if full_act:
@@ -326,13 +327,13 @@ def ingest(npz_path: str, truncate_at_trigger: bool = True, box_override=None, f
     elif truncate_at_trigger and first_entry is not None:
         frames = frames[:first_entry + 1]
         actions_bt = actions_bt[:first_entry + 1]
-        axis_actions_bt = axis_actions_bt[:first_entry + 1]
+        actions_legacy10 = actions_legacy10[:first_entry + 1]
         print(f"  truncated to {len(frames)} frames (up to and including the cutscene-trigger entry)")
 
     return {
         "frames": frames,
         "actions": actions_bt,
-        "axis_actions": axis_actions_bt,
+        "actions_legacy10": actions_legacy10,
         "n_frames": len(frames),
         "sanity_passed": passed,
         "sanity_detail": detail,

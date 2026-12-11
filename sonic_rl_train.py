@@ -776,7 +776,13 @@ BUTTONS = ['B', 'A', 'MODE', 'START', 'UP', 'DOWN', 'LEFT', 'RIGHT', 'C', 'Y', '
 # to press them, so they're not part of the output space at all, always 0 in the env
 # action vector regardless of what the policy does.
 LEARNABLE_BUTTONS = ['B', 'A', 'UP', 'DOWN', 'LEFT', 'RIGHT', 'C', 'Y', 'X', 'Z']
-N_BUTTONS = len(LEARNABLE_BUTTONS)
+# 2026-12-11 (Phase 3 cutover, see /home/foxo/.claude/plans/sunny-hopping-reef.md):
+# N_BUTTONS is now the ACTIVE output count for the 3-output axis action space
+# (AXIS_BUTTONS, defined below near demo_actions_to_axis_labels()) - NOT
+# len(LEARNABLE_BUTTONS) anymore. LEARNABLE_BUTTONS/buttons_to_multibinary()/
+# multibinary_to_buttons() are kept for reference/debugging only; nothing in the
+# live rollout/training path reads them post-cutover.
+N_BUTTONS = 3
 _LEARNABLE_IDX_IN_FULL = [BUTTONS.index(b) for b in LEARNABLE_BUTTONS]
 
 # Step 37m (Foxo's idea, 2026-11-17, scoped with Foxo's S3K domain knowledge): a small
@@ -820,8 +826,6 @@ SATURATION_PENALTY_RATE = -0.001  # 2026-11-19: restored - Step 37t's "back to b
 # rule out reward-shaping as the cause of the night's collapse; the real cause
 # (disabled BC-anchor loss) has since been found and fixed, so normal reward shaping
 # applies again - see this file's "2026-11-19" entry in AGENTS.md.
-_SATURATION_PENALIZED_IDX = [i for i, b in enumerate(LEARNABLE_BUTTONS) if b not in ("RIGHT", "DOWN")]
-
 # Step 37e (Foxo's ask, 2026-11-16): the independent-per-button Bernoulli action
 # space (see sample_buttons' own docstring) allows physically-opposing pairs - LEFT+
 # RIGHT, UP+DOWN - to both be pressed at once, which is never useful input, only
@@ -910,6 +914,7 @@ def multibinary_to_buttons(full_vec: np.ndarray) -> np.ndarray:
 # simultaneously in any of the 137,245 real demo frames across demos/+demos_fullact/).
 AXIS_BUTTONS = ['UD', 'LR', 'JUMP']
 N_AXIS_BUTTONS = len(AXIS_BUTTONS)
+assert N_AXIS_BUTTONS == N_BUTTONS, "AXIS_BUTTONS and the active N_BUTTONS have drifted apart"
 
 # Tri-state Schmitt-trigger decode for the UD/LR bipolar axes - same spirit as
 # PRESS_THRESHOLD/RELEASE_THRESHOLD above (narrow gap tolerates oscillation near a
@@ -1396,34 +1401,20 @@ def run_episode(env, tracker, policy=None, rng=None, max_steps=1000, pre_visited
     # TIMER_BYTE_ADDR's own comment above for why it no longer gates outcome/reward.
     defeat_pending_since = None       # Step 30 primary signal's confirmation-window
     defeat_pending_timer_val = None   # state - see the elif boss_fight_started: block below.
-    hold_counters = np.zeros(N_BUTTONS, dtype=np.int32)  # Step 37m: consecutive frames each button has been held, reset to 0 on release
-    prev_button_vec = np.zeros(N_BUTTONS, dtype=np.int8)  # hysteresis state (2026-12-08) - see PRESS_THRESHOLD/RELEASE_THRESHOLD
+    hold_counters = np.zeros(N_BUTTONS, dtype=np.int32)  # Step 37m: consecutive frames in a PENALIZED state per axis (UP, LEFT, JUMP - see _axis_penalized_mask() below), reset to 0 when not in that state
+    prev_axis_state = np.zeros(3, dtype=np.int8)  # 2026-12-11 (Phase 3 cutover): [UD,LR] tri-state in {-1,0,1}, JUMP binary in {0,1} - see axis_probs_to_multibinary()
     for t in range(max_steps):
         gray = downsample_gray(obs, IW, IH)
         if policy is None:
-            # random baseline in the multi-label space: independent Bernoulli(0.5) per
-            # learnable button - the natural "uniform random" analog now that actions
-            # aren't a fixed categorical menu (matches the policy's own action
-            # representation exactly, just with untrained/unbiased per-button coin flips).
-            button_vec = rng.integers(0, 2, size=N_BUTTONS).astype(np.int8)
+            # random baseline in the new 3-axis space: UD/LR uniform in [0,1] (so the
+            # tri-state decode below samples NEG/NEUTRAL/POS roughly per the same
+            # entry-threshold geometry a real policy would), JUMP uniform Bernoulli via
+            # the same decode. Matches the policy's own action representation exactly,
+            # just with an untrained/unbiased random probability vector feeding it.
+            probs = rng.random(N_BUTTONS).astype(np.float32)
             step_value = 0.0  # PPO-upgrade Phase 3: no critic estimate for the random baseline
             step_old_logits = np.zeros(N_BUTTONS, dtype=np.float32)  # PPO-upgrade Phase 4: no policy, no logits
         else:
-            # 2026-11-19 (Foxo's hypothesis, confirmed by direct test - see
-            # check_lr_combo.py): suppress_opposing_directions() used to force a fresh
-            # independent 50/50 coinflip between LEFT/RIGHT (and UP/DOWN) every single
-            # step whenever both sampled true. Checked directly what the real Genesis
-            # emulator does with a literal simultaneous LEFT+RIGHT input: it is NOT
-            # frozen/degenerate - it continues in whichever direction was most recently
-            # the active one (matches Foxo's memory of "last pressed wins"), a sane,
-            # deterministic, LEARNABLE rule. The artificial per-step coinflip was
-            # replacing that real game behavior with pure noise - confirmed live as the
-            # mechanism behind an episode-long LEFT/RIGHT oscillation trap (both
-            # buttons' raw probabilities pinned to ~1.0 simultaneously at one spot in
-            # the level, the coinflip then turning that into a random walk with zero
-            # net progress for the rest of the episode). Removed - the raw, possibly-
-            # simultaneous button vector now goes straight to env.step(), same as a
-            # real controller would.
             if server is not None:
                 probs, step_value, step_old_logits = server.infer(gray)
             else:
@@ -1432,20 +1423,29 @@ def run_episode(env, tracker, policy=None, rng=None, max_steps=1000, pre_visited
                 probs = probs[0]
                 step_old_logits = step_old_logits_full[0]
                 step_value = float(step_value_full[0])
-            # Hysteresis thresholding (see the comment above PRESS_THRESHOLD for the
-            # full reasoning) - no per-step coin flip, act on the policy's own call
-            # every time, but a held button only releases below RELEASE_THRESHOLD and
-            # an unheld button only presses above PRESS_THRESHOLD, so single-frame
-            # boundary noise around 0.5 no longer flips the button every step.
-            button_vec = np.where(
-                prev_button_vec == 1,
-                (probs > RELEASE_THRESHOLD).astype(np.int8),
-                (probs > PRESS_THRESHOLD).astype(np.int8),
-            )
-            prev_button_vec = button_vec
+        # 2026-12-11 (Phase 3 cutover - 3-output axis action space, see
+        # /home/foxo/.claude/plans/sunny-hopping-reef.md): tri-state hysteresis decode
+        # per axis (axis_probs_to_multibinary()) replaces the old independent
+        # per-button Schmitt trigger. A bipolar axis structurally cannot represent
+        # LEFT+RIGHT (or UP+DOWN) both held at once - the exact mechanism behind the
+        # 2026-11-19/20 and 2026-12-10 flat-probability collapses - so the
+        # 2026-11-19 "last pressed wins" real-hardware finding that motivated
+        # removing suppress_opposing_directions()'s coinflip is now enforced by the
+        # representation itself, not by any runtime tie-break logic.
+        mb, new_axis_state = axis_probs_to_multibinary(probs, prev_axis_state)
+        # button_vec is the axis-label-space action actually taken this step (what
+        # gets stored for training) - NOT the tri-state decode's internal {-1,0,1}
+        # representation, which is why this maps back into the same {0,0.5,1}/{0,1}
+        # space ingest_demo.py's demo_actions_to_axis_labels() uses, so BC-pretrain
+        # demo labels and real-rollout actions live in one consistent space.
+        button_vec = np.array([
+            (new_axis_state[0] + 1) / 2.0,  # UD: NEG(-1)->0.0, NEUTRAL(0)->0.5, POS(1)->1.0
+            (new_axis_state[1] + 1) / 2.0,  # LR: same mapping
+            float(new_axis_state[2]),       # JUMP: already 0/1
+        ], dtype=np.float32)
+        prev_axis_state = new_axis_state
         values.append(step_value)
         old_logits_list.append(step_old_logits)
-        mb = buttons_to_multibinary(button_vec)
         _step_t0 = time.time() if render_fps else None
         obs, _env_reward, terminated, truncated, info = env.step(mb)
         if render_fps and getattr(env, "render_mode", None) == "human":
@@ -1474,8 +1474,15 @@ def run_episode(env, tracker, policy=None, rng=None, max_steps=1000, pre_visited
         # including genuinely good progress - the identical backward-bleed problem
         # already fixed for DEATH_PENALTY, Step 37h, just not applied here the first
         # time around).
-        hold_counters = np.where(button_vec == 1, hold_counters + 1, 0)
-        over = hold_counters[_SATURATION_PENALIZED_IDX] > HOLD_FREE_FRAMES
+        # 2026-12-11 (Phase 3 cutover): penalized states are UP (UD==-1), LEFT
+        # (LR==-1), and JUMP held (JUMP==1) - DOWN (UD==1) and RIGHT (LR==1) stay
+        # excluded, same as the original per-button exclusion's reasoning (RIGHT is
+        # the primary movement direction, DOWN has real sustained uses: roll,
+        # spin-dash charge, dismount-held).
+        penalized_now = np.array([new_axis_state[0] == -1, new_axis_state[1] == -1,
+                                   new_axis_state[2] == 1])
+        hold_counters = np.where(penalized_now, hold_counters + 1, 0)
+        over = hold_counters > HOLD_FREE_FRAMES
         saturation_violations.append(int(over.sum()))
         died = prev_lives is not None and lives is not None and lives < prev_lives
         prev_lives = lives

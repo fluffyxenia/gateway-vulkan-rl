@@ -38,7 +38,7 @@ import numpy as np
 sys.path.insert(0, "/home/foxo/gateway-vulkan-rl")
 from ingest_demo import ingest
 from policy_net import IW, IH
-from sonic_rl_train import N_BUTTONS, LEARNABLE_BUTTONS, SAFE_MINIBATCH
+from sonic_rl_train import N_BUTTONS, AXIS_BUTTONS, SAFE_MINIBATCH
 
 TRAINER = "/home/foxo/gateway-vulkan-rl/sonic_policy_train"
 BATCH_FILE = "/home/foxo/gateway-vulkan-rl/bc_pretrain_batch.bin"
@@ -168,7 +168,7 @@ def main():
         raise RuntimeError(f"trainer failed with exit code {result.returncode}")
 
     print(f"BC-pretrained weights written to {args.out}")
-    print(f"LEARNABLE_BUTTONS order (for reference): {LEARNABLE_BUTTONS}")
+    print(f"AXIS_BUTTONS order (for reference): {AXIS_BUTTONS}")
     print("\nTo actually use this as the RL starting point: copy/rename this file over "
           "sonic_rl_train.py's WEIGHTS_FILE (sonic_policy_weights.bin) BEFORE launching "
           "a training run - this script deliberately does not do that automatically.")
