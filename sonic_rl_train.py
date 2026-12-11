@@ -911,6 +911,76 @@ def multibinary_to_buttons(full_vec: np.ndarray) -> np.ndarray:
 AXIS_BUTTONS = ['UD', 'LR', 'JUMP']
 N_AXIS_BUTTONS = len(AXIS_BUTTONS)
 
+# Tri-state Schmitt-trigger decode for the UD/LR bipolar axes - same spirit as
+# PRESS_THRESHOLD/RELEASE_THRESHOLD above (narrow gap tolerates oscillation near a
+# boundary without flipping every frame), extended to 3 states instead of 2. A held
+# NEG/POS state only releases back to NEUTRAL once it crosses the matching *_EXIT
+# threshold; NEUTRAL only enters NEG/POS once it crosses the wider *_ENTER threshold.
+# A direct NEG<->POS flip in one step is possible (and correct) if the probability
+# swings past the opposite ENTER threshold in a single frame - no need to force a
+# pass through NEUTRAL first.
+#
+# These starting values are a first guess, NOT yet tuned against this policy's real
+# post-BC-pretrain probability range - PRESS_THRESHOLD/RELEASE_THRESHOLD went through
+# exactly this same trace-then-narrow process (started 0.55/0.45, narrowed to
+# 0.52/0.48 after a direct probability trace showed the wider band suppressing real
+# signal). Re-trace against the new 3-output checkpoint (Phase 6/7 of
+# /home/foxo/.claude/plans/sunny-hopping-reef.md) before trusting these numbers.
+AXIS_NEG_ENTER = 0.25
+AXIS_NEG_EXIT = 0.35
+AXIS_POS_EXIT = 0.65
+AXIS_POS_ENTER = 0.75
+
+
+def decode_axis_tristate(prev_state: int, prob: float) -> int:
+    """prev_state/return value in {-1, 0, +1} (NEG, NEUTRAL, POS). See the
+    AXIS_NEG_ENTER/AXIS_POS_ENTER comment above for the hysteresis rationale."""
+    if prev_state == 1:
+        if prob <= AXIS_NEG_ENTER:
+            return -1
+        return 1 if prob >= AXIS_POS_EXIT else 0
+    elif prev_state == -1:
+        if prob >= AXIS_POS_ENTER:
+            return 1
+        return -1 if prob <= AXIS_NEG_EXIT else 0
+    else:
+        if prob >= AXIS_POS_ENTER:
+            return 1
+        if prob <= AXIS_NEG_ENTER:
+            return -1
+        return 0
+
+
+def axis_probs_to_multibinary(axis_probs: np.ndarray, prev_axis_state: np.ndarray) -> tuple:
+    """axis_probs: (3,) float array in AXIS_BUTTONS order (UD, LR, JUMP).
+    prev_axis_state: (3,) int8 array - [0]=UD tri-state, [1]=LR tri-state (both in
+    {-1,0,1}), [2]=JUMP binary state (0 or 1, using the existing
+    PRESS_THRESHOLD/RELEASE_THRESHOLD Schmitt trigger, not the tri-state one).
+
+    Returns (full_button_vec: (len(BUTTONS),) int8, new_axis_state: (3,) int8).
+    JUMP decode fires B+A+C together (functionally identical in-game - no need to
+    arbitrarily pick one of the three)."""
+    ud_state = decode_axis_tristate(int(prev_axis_state[0]), float(axis_probs[0]))
+    lr_state = decode_axis_tristate(int(prev_axis_state[1]), float(axis_probs[1]))
+    jump_prob = float(axis_probs[2])
+    jump_held = bool(prev_axis_state[2])
+    jump_state = int(jump_prob > (RELEASE_THRESHOLD if jump_held else PRESS_THRESHOLD))
+
+    v = np.zeros(len(BUTTONS), dtype=np.int8)
+    if ud_state == 1:
+        v[BUTTONS.index('DOWN')] = 1
+    elif ud_state == -1:
+        v[BUTTONS.index('UP')] = 1
+    if lr_state == 1:
+        v[BUTTONS.index('RIGHT')] = 1
+    elif lr_state == -1:
+        v[BUTTONS.index('LEFT')] = 1
+    if jump_state:
+        v[BUTTONS.index('B')] = 1
+        v[BUTTONS.index('A')] = 1
+        v[BUTTONS.index('C')] = 1
+    return v, np.array([ud_state, lr_state, jump_state], dtype=np.int8)
+
 
 def demo_actions_to_axis_labels(full_vec: np.ndarray) -> np.ndarray:
     """Given a (T, len(BUTTONS)) array in the full Genesis-controller order (same
